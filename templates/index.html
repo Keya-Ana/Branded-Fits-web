@@ -901,6 +901,9 @@
         let orders = JSON.parse(localStorage.getItem('bf_orders')) || initialOrders;
         let adminOrders = [];
         let adminDashboardStats = null;
+        let expandedAdminOrderId = null;
+        let adminOrderDetails = null;
+        let adminOrderDetailsError = null;
         let isOwnerAuthenticated = false;
         let cart = JSON.parse(localStorage.getItem('bf_cart')) || [
             { product: initialProducts[0], size: 'M', qty: 1 },
@@ -938,6 +941,12 @@
             isOwnerAuthenticated = authenticated;
             document.getElementById('adminLoginPanel').classList.toggle('hidden', authenticated);
             document.getElementById('adminDashboardContent').classList.toggle('hidden', !authenticated);
+            if (!authenticated) {
+                expandedAdminOrderId = null;
+                adminOrderDetails = null;
+                adminOrderDetailsError = null;
+                renderAdminTables();
+            }
         }
 
         async function openOwnerDashboard() {
@@ -1027,6 +1036,7 @@
                 adminDashboardStats = dashboard.stats;
                 adminOrders = dashboard.orders.map(order => ({
                     ...order,
+                    numericId: Number(order.id),
                     id: `#BF${String(order.id).padStart(6, '0')}`,
                     amount: Number(order.amount)
                 }));
@@ -1783,6 +1793,111 @@
             document.getElementById('adminOrderFilterReset').classList.toggle('hidden', status === 'all');
         }
 
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, character => ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;'
+            })[character]);
+        }
+
+        function safeImageUrl(value) {
+            const url = String(value ?? '');
+            return /^(https?:\/\/|\/(?!\/))/i.test(url) ? url : '';
+        }
+
+        async function toggleAdminOrderDetails(orderId) {
+            if (!isOwnerAuthenticated) return;
+
+            if (expandedAdminOrderId === orderId) {
+                expandedAdminOrderId = null;
+                adminOrderDetails = null;
+                adminOrderDetailsError = null;
+                renderAdminTables();
+                return;
+            }
+
+            expandedAdminOrderId = orderId;
+            adminOrderDetails = null;
+            adminOrderDetailsError = null;
+            renderAdminTables();
+
+            try {
+                const response = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}`);
+                const order = await response.json();
+                if (!response.ok) {
+                    if (response.status === 401) {
+                        setOwnerDashboardAccess(false);
+                        return;
+                    }
+                    throw new Error(order.error || 'Order details could not be loaded.');
+                }
+
+                if (expandedAdminOrderId !== orderId) return;
+                adminOrderDetails = order;
+                renderAdminTables();
+            } catch (error) {
+                console.error('Unable to load order details:', error);
+                if (expandedAdminOrderId !== orderId) return;
+                adminOrderDetailsError = error.message;
+                renderAdminTables();
+            }
+        }
+
+        function renderAdminOrderDetails(orderId) {
+            if (adminOrderDetailsError) {
+                return `<p role="alert" class="text-sm text-red-600">${escapeHtml(adminOrderDetailsError)}</p>`;
+            }
+            if (!adminOrderDetails) {
+                return '<p class="text-sm text-brand-grayMuted">Loading order details...</p>';
+            }
+
+            const order = adminOrderDetails;
+            const customer = order.customer || {};
+            const items = Array.isArray(order.items) ? order.items : [];
+            return `
+                <div class="mb-5">
+                    <p class="text-xs font-semibold uppercase tracking-wider text-brand-gold">Order details</p>
+                    <h4 class="heading-serif text-lg font-bold text-brand-dark mt-1">#BF${String(orderId).padStart(6, '0')}</h4>
+                </div>
+                <div class="grid sm:grid-cols-2 gap-3 mb-6">
+                    <div class="rounded-xl bg-brand-sand/50 p-4">
+                        <h5 class="text-xs font-bold uppercase tracking-wider text-brand-grayMuted mb-3">Customer</h5>
+                        <dl class="space-y-2 text-sm">
+                            <div><dt class="inline font-semibold">Name: </dt><dd class="inline">${escapeHtml(customer.name || 'Not provided')}</dd></div>
+                            <div><dt class="inline font-semibold">Email: </dt><dd class="inline break-all">${escapeHtml(customer.email || 'Not provided')}</dd></div>
+                            <div><dt class="inline font-semibold">Phone: </dt><dd class="inline">${escapeHtml(customer.phone || 'Not provided')}</dd></div>
+                            <div><dt class="inline font-semibold">Delivery address: </dt><dd class="inline">${escapeHtml([customer.address, customer.city, customer.region].filter(Boolean).join(', ') || 'Not provided')}</dd></div>
+                        </dl>
+                    </div>
+                    <div class="rounded-xl bg-brand-sand/50 p-4">
+                        <h5 class="text-xs font-bold uppercase tracking-wider text-brand-grayMuted mb-3">Payment & fulfillment</h5>
+                        <dl class="space-y-2 text-sm">
+                            <div><dt class="inline font-semibold">Order status: </dt><dd class="inline">${escapeHtml(order.status || 'Not provided')}</dd></div>
+                            <div><dt class="inline font-semibold">Payment status: </dt><dd class="inline">${escapeHtml(order.paymentStatus || 'Not provided')}</dd></div>
+                            <div><dt class="inline font-semibold">Order total: </dt><dd class="inline font-bold text-brand-gold">GH₵ ${escapeHtml(Number(order.amount || 0).toFixed(2))}</dd></div>
+                        </dl>
+                    </div>
+                </div>
+                <h5 class="text-xs font-bold uppercase tracking-wider text-brand-grayMuted mb-3">Items ordered</h5>
+                ${items.length ? `<div class="space-y-3">${items.map(item => {
+                    const image = safeImageUrl(item.image);
+                    return `
+                        <div class="flex items-center gap-4 rounded-xl border border-brand-border p-3">
+                            ${image ? `<img src="${escapeHtml(image)}" alt="${escapeHtml(item.name || 'Ordered product')}" class="w-16 h-20 rounded-lg object-cover bg-brand-sand">` : '<div class="w-16 h-20 rounded-lg bg-brand-sand flex items-center justify-center text-[10px] text-brand-grayMuted">No image</div>'}
+                            <div class="min-w-0 flex-1">
+                                <p class="font-semibold text-brand-dark">${escapeHtml(item.name || 'Product')}</p>
+                                <p class="text-xs text-brand-grayMuted mt-1">Size: ${escapeHtml(item.size || 'Not specified')} · Quantity: ${escapeHtml(item.quantity ?? 0)}</p>
+                            </div>
+                            <p class="shrink-0 text-sm font-bold text-brand-gold">GH₵ ${escapeHtml(item.unitPrice ?? '0.00')} each</p>
+                        </div>
+                    `;
+                }).join('')}</div>` : '<p class="text-sm text-brand-grayMuted">No item details were saved for this order.</p>'}
+            `;
+        }
+
         function renderAdminTables() {
             // Inventory Table
             const prodTbody = document.getElementById('adminProductsTable');
@@ -1812,11 +1927,13 @@
                     : adminOrders.filter(order => order.status === adminOrderStatusFilter);
             orderTbody.innerHTML = visibleOrders.length ? visibleOrders.map(o => `
                 <tr>
-                    <td class="p-3 font-mono font-bold">${o.id}</td>
-                    <td class="p-3">${o.customer}</td>
+                    <td class="p-3 font-mono font-bold">
+                        <button type="button" aria-expanded="${expandedAdminOrderId === o.numericId}" aria-controls="adminOrderDetails-${o.numericId}" onclick="toggleAdminOrderDetails(${o.numericId})" class="text-brand-gold underline underline-offset-2 hover:text-brand-dark focus:outline-none focus:ring-2 focus:ring-brand-gold rounded">${escapeHtml(o.id)}</button>
+                    </td>
+                    <td class="p-3">${escapeHtml(o.customer)}</td>
                     <td class="p-3 font-bold text-brand-gold">GH₵ ${o.amount}</td>
                     <td class="p-3">
-                        <span class="px-2 py-0.5 rounded text-[10px] font-bold ${getStatusStyle(o.status)}">${o.status}</span>
+                        <span class="px-2 py-0.5 rounded text-[10px] font-bold ${getStatusStyle(o.status)}">${escapeHtml(o.status)}</span>
                     </td>
                     <td class="p-3 text-right">
                         <select onchange="updateOrderStatus('${o.id}', this.value)" class="border border-brand-border text-[11px] rounded p-1 bg-white">
@@ -1829,6 +1946,15 @@
                         </select>
                     </td>
                 </tr>
+                ${expandedAdminOrderId === o.numericId ? `
+                    <tr id="adminOrderDetails-${o.numericId}" aria-live="polite">
+                        <td colspan="5" class="p-4 sm:p-5 bg-brand-sand/30">
+                            <div class="rounded-xl border border-brand-border bg-white p-4 sm:p-5">
+                                ${renderAdminOrderDetails(o.numericId)}
+                            </div>
+                        </td>
+                    </tr>
+                ` : ''}
             `).join('') : `
                 <tr>
                     <td colspan="5" class="p-4 text-center text-brand-grayMuted">

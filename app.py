@@ -26,12 +26,36 @@ DELIVERY_FEE = Decimal("20.00")
 PAYSTACK_API_URL = "https://api.paystack.co"
 OWNER_TOKEN = os.environ.get("OWNER_TOKEN") or "123456"
 DEMO_PRODUCTS = {
-    "p1": ("Elegant Midi Dress", Decimal("180.00")),
-    "p2": ("Casual Co-ord Set", Decimal("160.00")),
-    "p3": ("White Top & Pants", Decimal("190.00")),
-    "p4": ("Bodycon Dress", Decimal("170.00")),
-    "p5": ("Classic Blazer Set", Decimal("250.00")),
-    "p6": ("Sleek Jumpsuit", Decimal("200.00")),
+    "p1": {
+        "name": "Elegant Midi Dress",
+        "price": Decimal("180.00"),
+        "image": "https://images.unsplash.com/photo-1595777457583-95e059d581b8?auto=format&fit=crop&q=80&w=600",
+    },
+    "p2": {
+        "name": "Casual Co-ord Set",
+        "price": Decimal("160.00"),
+        "image": "https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&q=80&w=600",
+    },
+    "p3": {
+        "name": "White Top & Pants",
+        "price": Decimal("190.00"),
+        "image": "https://images.unsplash.com/photo-1509631179647-0177331693ae?auto=format&fit=crop&q=80&w=600",
+    },
+    "p4": {
+        "name": "Bodycon Dress",
+        "price": Decimal("170.00"),
+        "image": "https://images.unsplash.com/photo-1566174053879-31528523f8ae?auto=format&fit=crop&q=80&w=600",
+    },
+    "p5": {
+        "name": "Classic Blazer Set",
+        "price": Decimal("250.00"),
+        "image": "https://images.unsplash.com/photo-1548624313-0396c75e4b1a?auto=format&fit=crop&q=80&w=600",
+    },
+    "p6": {
+        "name": "Sleek Jumpsuit",
+        "price": Decimal("200.00"),
+        "image": "https://images.unsplash.com/photo-1539109136881-3be0616acf4b?auto=format&fit=crop&q=80&w=600",
+    },
 }
 
 
@@ -297,6 +321,59 @@ def get_admin_dashboard():
     })
 
 
+@app.route("/api/admin/orders/<int:order_id>", methods=["GET"])
+@owner_required
+def get_admin_order_details(order_id):
+    with get_db_connection() as connection:
+        order = connection.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if order is None:
+            return jsonify({"error": "Order not found."}), 404
+
+        product_images = {
+            str(row["id"]): row["image"]
+            for row in connection.execute("SELECT id, image FROM products")
+        }
+
+    try:
+        items = json.loads(order["items"] or "[]")
+    except json.JSONDecodeError:
+        app.logger.exception("Order %s contains invalid item data.", order_id)
+        return jsonify({"error": "The order's item details could not be read."}), 500
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        app.logger.error("Order %s contains invalid item data.", order_id)
+        return jsonify({"error": "The order's item details could not be read."}), 500
+
+    order_items = []
+    for item in items:
+        product_id = str(item.get("productId", ""))
+        demo_product = DEMO_PRODUCTS.get(product_id, {})
+        order_items.append({
+            "name": item.get("name", "Product"),
+            "size": item.get("size", ""),
+            "quantity": item.get("quantity", 0),
+            "unitPrice": item.get("unitPrice", "0.00"),
+            "image": item.get("image") or product_images.get(product_id) or demo_product.get("image", ""),
+        })
+
+    return jsonify({
+        "id": order["id"],
+        "customer": {
+            "name": order["customer_name"] or "",
+            "email": order["email"] or "",
+            "phone": order["phone"] or "",
+            "address": order["address"] or "",
+            "city": order["city"] or "",
+            "region": order["region"] or "",
+        },
+        "amount": order["total_amount"] or 0,
+        "status": order["order_status"],
+        "paymentStatus": order["payment_status"],
+        "items": order_items,
+    })
+
+
 @app.route("/api/orders/<int:order_id>/status", methods=["POST"])
 @owner_required
 def update_order_status(order_id):
@@ -407,17 +484,18 @@ def initialize_payment():
         return jsonify({"error": "Your cart is empty."}), 400
 
     catalog = {
-        product_id: {"name": name, "price": price}
-        for product_id, (name, price) in DEMO_PRODUCTS.items()
+        product_id: product
+        for product_id, product in DEMO_PRODUCTS.items()
     }
     with get_db_connection() as connection:
         database_products = connection.execute(
-            "SELECT id, name, price FROM products WHERE status = 'active'"
+            "SELECT id, name, price, image FROM products WHERE status = 'active'"
         ).fetchall()
     catalog.update({
         str(product["id"]): {
             "name": product["name"],
             "price": Decimal(str(product["price"])),
+            "image": product["image"],
         }
         for product in database_products
     })
@@ -442,6 +520,7 @@ def initialize_payment():
                 "size": str(item.get("size", ""))[:20],
                 "quantity": quantity,
                 "unitPrice": str(price.quantize(Decimal("0.01"))),
+                "image": product["image"],
             })
     except (AttributeError, InvalidOperation, TypeError, ValueError):
         return jsonify({"error": "Your cart contains an invalid item."}), 400
