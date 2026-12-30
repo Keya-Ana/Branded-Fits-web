@@ -4,3 +4,5 @@ python app.py
 
 
 copy and paste the above code in the terminal to configure the paystack keys run the python server for the website
+
+Owner dashboard access: open Owner Dashboard and enter the token 123456.

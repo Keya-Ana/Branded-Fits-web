@@ -5,18 +5,26 @@ import secrets
 import sqlite3
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
+from functools import wraps
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, session
 from flask_cors import CORS
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1",
+)
 CORS(app)
 DATABASE_PATH = Path(__file__).with_name("branded_fits.db")
 DELIVERY_FEE = Decimal("20.00")
 PAYSTACK_API_URL = "https://api.paystack.co"
+OWNER_TOKEN = os.environ.get("OWNER_TOKEN") or "123456"
 DEMO_PRODUCTS = {
     "p1": ("Elegant Midi Dress", Decimal("180.00")),
     "p2": ("Casual Co-ord Set", Decimal("160.00")),
@@ -25,6 +33,16 @@ DEMO_PRODUCTS = {
     "p5": ("Classic Blazer Set", Decimal("250.00")),
     "p6": ("Sleek Jumpsuit", Decimal("200.00")),
 }
+
+
+def owner_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        if not session.get("owner_authenticated"):
+            return jsonify({"error": "Owner login is required."}), 401
+        return view(*args, **kwargs)
+
+    return wrapped_view
 
 
 @contextmanager
@@ -208,7 +226,33 @@ def get_products():
     ])
 
 
+@app.route("/api/admin/session", methods=["GET"])
+def get_admin_session():
+    return jsonify({"authenticated": bool(session.get("owner_authenticated"))})
+
+
+@app.route("/api/admin/login", methods=["POST"])
+def login_admin():
+    data = request.get_json(silent=True)
+    token = data.get("token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not secrets.compare_digest(
+        token.encode("utf-8"), OWNER_TOKEN.encode("utf-8")
+    ):
+        return jsonify({"error": "The owner token is incorrect."}), 401
+
+    session.clear()
+    session["owner_authenticated"] = True
+    return jsonify({"authenticated": True})
+
+
+@app.route("/api/admin/logout", methods=["POST"])
+def logout_admin():
+    session.clear()
+    return jsonify({"authenticated": False})
+
+
 @app.route("/api/admin/dashboard", methods=["GET"])
+@owner_required
 def get_admin_dashboard():
     with get_db_connection() as connection:
         order_rows = connection.execute(
@@ -254,6 +298,7 @@ def get_admin_dashboard():
 
 
 @app.route("/api/orders/<int:order_id>/status", methods=["POST"])
+@owner_required
 def update_order_status(order_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -280,6 +325,7 @@ def update_order_status(order_id):
 
 
 @app.route("/api/products", methods=["POST"])
+@owner_required
 def add_product():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -327,6 +373,7 @@ def add_product():
 
 
 @app.route("/api/products/<int:prod_id>", methods=["DELETE"])
+@owner_required
 def remove_product(prod_id):
     with get_db_connection() as connection:
         connection.execute(
