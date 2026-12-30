@@ -69,6 +69,12 @@ def owner_required(view):
     return wrapped_view
 
 
+def generate_order_id():
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    suffix = "".join(secrets.choice(alphabet) for _ in range(8))
+    return f"#BF{suffix}"
+
+
 @contextmanager
 def get_db_connection():
     connection = sqlite3.connect(DATABASE_PATH)
@@ -106,6 +112,7 @@ def init_db():
         connection.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id TEXT,
                 customer_name TEXT,
                 phone TEXT,
                 address TEXT,
@@ -129,6 +136,30 @@ def init_db():
         ):
             if column not in columns:
                 connection.execute(f"ALTER TABLE orders ADD COLUMN {column} {declaration}")
+        if "order_id" not in columns:
+            connection.execute("ALTER TABLE orders ADD COLUMN order_id TEXT")
+
+        existing_ids = {
+            row["order_id"]
+            for row in connection.execute(
+                "SELECT order_id FROM orders WHERE order_id IS NOT NULL"
+            )
+        }
+        for row in connection.execute(
+            "SELECT id FROM orders WHERE order_id IS NULL OR order_id = ''"
+        ):
+            while True:
+                order_id = generate_order_id()
+                if order_id not in existing_ids:
+                    break
+            existing_ids.add(order_id)
+            connection.execute(
+                "UPDATE orders SET order_id = ? WHERE id = ?",
+                (order_id, row["id"]),
+            )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_order_id ON orders(order_id)"
+        )
 
 
 init_db()
@@ -281,7 +312,7 @@ def get_admin_dashboard():
     with get_db_connection() as connection:
         order_rows = connection.execute(
             """
-            SELECT id, customer_name, total_amount, order_status, payment_status
+            SELECT id, order_id, customer_name, total_amount, order_status, payment_status
             FROM orders
             ORDER BY id DESC
             """
@@ -300,6 +331,7 @@ def get_admin_dashboard():
     orders = [
         {
             "id": row["id"],
+            "publicId": row["order_id"],
             "customer": row["customer_name"] or "Customer",
             "amount": row["total_amount"] or 0,
             "status": row["order_status"],
@@ -358,7 +390,7 @@ def get_admin_order_details(order_id):
         })
 
     return jsonify({
-        "id": order["id"],
+        "id": order["order_id"],
         "customer": {
             "name": order["customer_name"] or "",
             "email": order["email"] or "",
@@ -370,6 +402,63 @@ def get_admin_order_details(order_id):
         "amount": order["total_amount"] or 0,
         "status": order["order_status"],
         "paymentStatus": order["payment_status"],
+        "items": order_items,
+    })
+
+
+@app.route("/api/orders/lookup", methods=["GET"])
+def lookup_order():
+    raw_order_id = request.args.get("order_id", "").strip()
+    normalized_order_id = raw_order_id.upper()
+    if normalized_order_id.startswith("#"):
+        normalized_order_id = normalized_order_id[1:]
+    if not normalized_order_id.startswith("BF"):
+        normalized_order_id = f"BF{normalized_order_id}"
+    if not re.fullmatch(r"BF[A-Z2-9]{8}", normalized_order_id):
+        return jsonify({"error": "Enter a valid order ID, such as #BF2K4M7N8P."}), 400
+
+    with get_db_connection() as connection:
+        order = connection.execute(
+            """
+            SELECT id, order_id, customer_name, total_amount, items, order_status, payment_status
+            FROM orders
+            WHERE order_id = ?
+            """,
+            (f"#{normalized_order_id}",),
+        ).fetchone()
+        product_images = {
+            str(row["id"]): row["image"]
+            for row in connection.execute("SELECT id, image FROM products")
+        }
+    if order is None:
+        return jsonify({"error": "No order was found with that ID."}), 404
+
+    try:
+        items = json.loads(order["items"] or "[]")
+    except json.JSONDecodeError:
+        app.logger.exception("Order %s contains invalid item data.", normalized_order_id)
+        return jsonify({"error": "The order's item details could not be read."}), 500
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        app.logger.error("Order %s contains invalid item data.", normalized_order_id)
+        return jsonify({"error": "The order's item details could not be read."}), 500
+
+    order_items = []
+    for item in items:
+        product_id = str(item.get("productId", ""))
+        demo_product = DEMO_PRODUCTS.get(product_id, {})
+        order_items.append({
+            "name": item.get("name", "Product"),
+            "size": item.get("size", ""),
+            "quantity": item.get("quantity", 0),
+            "unitPrice": item.get("unitPrice", "0.00"),
+            "image": item.get("image") or product_images.get(product_id) or demo_product.get("image", ""),
+        })
+    return jsonify({
+        "orderId": order["order_id"],
+        "customerName": order["customer_name"] or "",
+        "amount": order["total_amount"] or 0,
+        "status": order["order_status"] or "Pending Payment",
+        "paymentStatus": order["payment_status"] or "Pending",
         "items": order_items,
     })
 
@@ -529,14 +618,21 @@ def initialize_payment():
     amount_in_pesewas = int(total * 100)
     reference = f"BF_{secrets.token_hex(16)}"
     with get_db_connection() as connection:
+        while True:
+            order_id = generate_order_id()
+            if connection.execute(
+                "SELECT 1 FROM orders WHERE order_id = ?", (order_id,)
+            ).fetchone() is None:
+                break
         cursor = connection.execute(
             """
             INSERT INTO orders (
-                customer_name, phone, address, region, city, email, total_amount,
+                order_id, customer_name, phone, address, region, city, email, total_amount,
                 items, payment_ref, order_status, payment_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Payment', 'Pending')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Payment', 'Pending')
             """,
             (
+                order_id,
                 customer["name"].strip(),
                 customer["phone"].strip(),
                 customer["address"].strip(),
@@ -557,7 +653,7 @@ def initialize_payment():
             "customer_name": customer["name"].strip(),
             "phone": customer["phone"].strip(),
         },
-        "orderId": f"#BF{cursor.lastrowid:06d}",
+        "orderId": order_id,
     })
 
 
@@ -580,7 +676,7 @@ def verify_payment():
     if order["payment_status"] == "Paid":
         return jsonify({
             "status": "success",
-            "orderId": f"#BF{order['id']:06d}",
+            "orderId": order["order_id"],
             "amount": f"{order['total_amount']:.2f}",
             "customer": order["customer_name"],
             "delivery": f"{order['address']}, {order['city']}, {order['region']}",
@@ -614,7 +710,7 @@ def verify_payment():
 
     return jsonify({
         "status": "success",
-        "orderId": f"#BF{order['id']:06d}",
+        "orderId": order["order_id"],
         "amount": f"{order['total_amount']:.2f}",
         "customer": order["customer_name"],
         "delivery": f"{order['address']}, {order['city']}, {order['region']}",
